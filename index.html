@@ -3656,12 +3656,14 @@
         const tex = gl.createTexture();
         gl.activeTexture(gl.TEXTURE0 + 5);
         gl.bindTexture(gl.TEXTURE_3D, tex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, width, depth, height, 0, gl.RED, gl.UNSIGNED_BYTE, volume);
         for (const side of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R])
           gl.texParameteri(gl.TEXTURE_3D, side, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
         gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.generateMipmap(gl.TEXTURE_3D);
+        return tex;
       }
       // Periodic multi-octave noise, ridged veins, grain pores and interlaced warp/weft.
       // The RGBA canvas atlas packs albedo, two signed height derivatives and roughness.
@@ -3789,9 +3791,11 @@
         const size = 512,
           printStart = 8,
           count = printStart + 8;
+        // Keep 2D canvas strictly 512x512 (iOS/Safari/mobile WebKit rejects 8192px canvases!)
+        // and upload procedural layers directly as raw Uint8Array to avoid premultiplied-alpha loss.
         const canvas = document.createElement('canvas');
         canvas.width = size;
-        canvas.height = size * count;
+        canvas.height = size;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         const noise = new Float32Array(256 * 256);
         for (let i = 0; i < noise.length; i++) noise[i] = random();
@@ -3809,14 +3813,52 @@
             d = ((j + 1) & mask) * 256;
           return mix(mix(noise[a + c], noise[b + c], u), mix(noise[a + d], noise[b + d], u), v);
         }
+        const atlas = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        // Pre-allocate full mipmap pyramid and upload every level on CPU to avoid
+        // Windows ANGLE/Intel driver bugs where gl.generateMipmap(TEXTURE_2D_ARRAY) leaves layers 1..N black!
+        const mipLevels = 10; // 512 -> 1
+        for (let lv = 0, w = size; lv < mipLevels; lv++, w >>= 1) {
+          gl.texImage3D(gl.TEXTURE_2D_ARRAY, lv, gl.RGBA8, w, w, count, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        }
+        function uploadSliceWithMips(slice, pixels) {
+          let cur = pixels,
+            w = size;
+          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, slice, w, w, 1, gl.RGBA, gl.UNSIGNED_BYTE, cur);
+          for (let lv = 1; lv < mipLevels; lv++) {
+            const nw = w >> 1;
+            const next = new Uint8Array(nw * nw * 4);
+            for (let y = 0; y < nw; y++) {
+              const row0 = y * 2 * w * 4,
+                row1 = (y * 2 + 1) * w * 4,
+                dstRow = y * nw * 4;
+              for (let x = 0; x < nw; x++) {
+                const s0 = row0 + x * 8,
+                  s1 = s0 + 4,
+                  s2 = row1 + x * 8,
+                  s3 = s2 + 4,
+                  d = dstRow + x * 4;
+                next[d] = (cur[s0] + cur[s1] + cur[s2] + cur[s3] + 2) >> 2;
+                next[d + 1] = (cur[s0 + 1] + cur[s1 + 1] + cur[s2 + 1] + cur[s3 + 1] + 2) >> 2;
+                next[d + 2] = (cur[s0 + 2] + cur[s1 + 2] + cur[s2 + 2] + cur[s3 + 2] + 2) >> 2;
+                next[d + 3] = (cur[s0 + 3] + cur[s1 + 3] + cur[s2 + 3] + cur[s3 + 3] + 2) >> 2;
+              }
+            }
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, lv, 0, 0, slice, nw, nw, 1, gl.RGBA, gl.UNSIGNED_BYTE, next);
+            cur = next;
+            w = nw;
+          }
+        }
         const height = new Float32Array(size * size),
-          surface = ctx.createImageData(size, size);
+          data = new Uint8Array(size * size * 4);
         for (let m = 0; m < count; m++) {
           if (m >= printStart) {
-            paintPrint(ctx, m - printStart, m * size, size);
+            paintPrint(ctx, m - printStart, 0, size);
+            uploadSliceWithMips(m, ctx.getImageData(0, 0, size, size).data);
             continue;
           }
-          const data = surface.data;
           for (let j = 0; j < size; j++)
             for (let i = 0; i < size; i++) {
               const k = j * size + i,
@@ -3894,31 +3936,19 @@
           for (let j = 0; j < size; j++)
             for (let i = 0; i < size; i++) {
               const k = j * size + i;
-              data[k * 4 + 1] = 128 + 400 * (height[k] - height[j * size + ((i + 1) % size)]);
-              data[k * 4 + 2] = 128 + 400 * (height[k] - height[((j + 1) % size) * size + i]);
+              data[k * 4 + 1] = clamp(128 + 400 * (height[k] - height[j * size + ((i + 1) % size)]), 0, 255);
+              data[k * 4 + 2] = clamp(128 + 400 * (height[k] - height[((j + 1) % size) * size + i]), 0, 255);
             }
-          ctx.putImageData(surface, 0, m * size);
+          uploadSliceWithMips(m, data);
         }
-        const atlas = gl.createTexture();
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas);
-        gl.texImage3D(
-          gl.TEXTURE_2D_ARRAY,
-          0,
-          gl.RGBA8,
-          size,
-          size,
-          count,
-          0,
-          gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          ctx.getImageData(0, 0, size, size * count).data
-        );
-        gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
         gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
         gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        // A second map stores static occlusion against flooring, including hidden contacts below furniture.
-        const resolution = 768,
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_BASE_LEVEL, 0);
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, mipLevels - 1);
+        // Power-of-two 512x512 contact AO map with explicit filter & wrap state for mobile/Safari WebGL2.
+        const resolution = 512,
           scale = resolution / 18,
           occlusion = new Float32Array(resolution * resolution).fill(1);
         for (const [x, y, c, s, w, d, spread, strength] of contacts) {
@@ -3945,6 +3975,7 @@
         const aoTexture = gl.createTexture();
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, aoTexture);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
         gl.texImage2D(
           gl.TEXTURE_2D,
           0,
@@ -3956,7 +3987,11 @@
           gl.UNSIGNED_BYTE,
           Uint8Array.from(occlusion, (x) => 255 * max(0.12, x))
         );
-        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        return { atlas, aoTexture };
       }
       const commonVertex = `#version 300 es
 precision highp float;
@@ -4246,7 +4281,7 @@ void main(){
  float nl=max(0.,dot(N,uSun));
  float exposure=0.;
  if(lit>.0001&&nl>.0)exposure=shadowPCF(vWorld+N*.0032,nl);
- float ao=texture(uAO,(p.xy+vec2(2.,3.))/18.).r;
+ float ao=max(.12,texture(uAO,(p.xy+vec2(2.,3.))/18.).r);
  ao=mix(1.,ao,(top?1.:.48)*(1.-smoothstep(.04,.73,p.z)));
  if(vCap==0&&m!=8&&m!=10&&m!=15)ao*=volumeAO(p,N);
  if(!top)ao*=.73+.27*smoothstep(.0,.47,p.z);
@@ -4571,8 +4606,8 @@ void main(){
           roof = upload(gl, ceiling);
         const stairTop = upload(gl, stairCover),
           stairBottom = upload(gl, stairBase);
-        materials(gl);
-        buildOcclusionVolume(gl);
+        const { atlas, aoTexture } = materials(gl);
+        const volumeTex = buildOcclusionVolume(gl);
         const shadowSize = 2048;
         function target(unit, depthMap) {
           const texture = gl.createTexture();
@@ -4712,6 +4747,12 @@ void main(){
           gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
           const u = setCamera(surfaces, view.vp, clip, false);
           setLight(u);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, aoTexture);
+          gl.activeTexture(gl.TEXTURE0 + 5);
+          gl.bindTexture(gl.TEXTURE_3D, volumeTex);
           gl.uniform1f(u.uShadowScale, span / 10.92);
           gl.uniform1i(u.uAtlas, 0);
           gl.uniform1i(u.uAO, 1);
